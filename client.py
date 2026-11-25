@@ -112,6 +112,17 @@ def create_remote_monitor(server_url: str, token: str):
                         and isinstance(device.get("ip"), str)
                     ]
                     self.devices = [device["ip"] for device in devices]
+                    raw_groups = result.get("groups", {})
+                    if isinstance(raw_groups, dict):
+                        self.device_groups = {
+                            str(name): {
+                                ip for ip in members
+                                if isinstance(ip, str)
+                            }
+                            for name, members in raw_groups.items()
+                            if isinstance(name, str)
+                            and isinstance(members, list)
+                        }
                     async with self.lock:
                         self.stats_cache["all_devices"] = devices
                     for ip, (_, started_at, duration, _) in list(
@@ -137,11 +148,16 @@ def create_remote_monitor(server_url: str, token: str):
                 return None
             payload = {"devices": devices, **values}
             try:
+                path = (
+                    f"/api/{action}"
+                    if action.startswith("groups/")
+                    else f"/api/commands/{action}"
+                )
                 return await asyncio.to_thread(
                     api_request,
                     self.server_url,
                     self.server_token,
-                    f"/api/commands/{action}",
+                    path,
                     "POST",
                     payload,
                 )
@@ -150,6 +166,58 @@ def create_remote_monitor(server_url: str, token: str):
                     "Удалённая операция %s не выполнена: %s", action, exc
                 )
                 return None
+
+        def _apply_remote_group_action(
+            self, action: str, name: str, devices: set
+        ) -> bool:
+            try:
+                result = api_request(
+                    self.server_url,
+                    self.server_token,
+                    f"/api/groups/{action}",
+                    "POST",
+                    {"name": name, "devices": sorted(devices)},
+                )
+                if not isinstance(result, dict):
+                    return False
+                raw_groups = result.get("groups", {})
+                if isinstance(raw_groups, dict):
+                    self.device_groups = {
+                        str(group_name): set(members)
+                        for group_name, members in raw_groups.items()
+                        if isinstance(group_name, str)
+                        and isinstance(members, list)
+                    }
+                return bool(result.get("success"))
+            except Exception as exc:
+                logging.error(
+                    "Удалённое изменение группы не выполнено: %s", exc
+                )
+                return False
+
+        def assign_devices_to_group(self, name: str, devices: set) -> None:
+            if not name.strip():
+                raise ValueError("Group name must not be empty")
+            if not devices:
+                raise ValueError("Select at least one device")
+            if not self._apply_remote_group_action(
+                "assign", name.strip(), devices
+            ):
+                raise ValueError("Remote group assignment failed")
+
+        def remove_devices_from_group(
+            self, name: str, devices: set
+        ) -> None:
+            if not self._apply_remote_group_action(
+                "remove", name, devices
+            ):
+                raise ValueError("Remote group removal failed")
+
+        def delete_group(self, name: str) -> None:
+            if not self._apply_remote_group_action(
+                "delete", name, set()
+            ):
+                raise ValueError("Remote group deletion failed")
 
         async def reboot_devices(self) -> int:
             result = await self._send_action("reboot")

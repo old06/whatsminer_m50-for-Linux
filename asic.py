@@ -24,6 +24,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
 CONFIG_FILE = os.path.join(BASE_DIR, "asic_devices.json")
+GROUPS_CONFIG_FILE = os.path.join(BASE_DIR, "asic_groups.json")
 LOG_FILE = os.path.join(BASE_DIR, "asic_monitor.log")
 API_PORT = 4433
 ACCOUNTS = {
@@ -402,6 +403,10 @@ class DeviceMonitor:
         self.scroll_offset = 0
         self.monitor_paused = False
         self.selected_devices: Set[str] = set()
+        self.device_groups: Dict[str, Set[str]] = (
+            load_device_groups(devices) if devices else {}
+        )
+        self.active_group: Optional[str] = None
         self.active_tasks: Set[asyncio.Task] = set()
         self.salt_cache: Dict[str, str] = {}
         self.stats_cache = {"all_devices": []}
@@ -482,6 +487,10 @@ class DeviceMonitor:
                 self._handle_key_up()
             elif key in [KEY_DOWN, 258, 66]:
                 self._handle_key_down(stdscr)
+            elif key == ord('a') and not self.chart_view:
+                self._toggle_all_devices()
+            elif key == ord('G'):
+                await self._show_group_menu(stdscr)
             elif self.chart_view:
                 if key == ord('g'):
                     self.chart_view = False
@@ -550,6 +559,143 @@ class DeviceMonitor:
                     await self.factory_reset()
             key = stdscr.getch()
 
+    async def _show_group_menu(self, stdscr) -> None:
+        row = 0
+        message = ""
+        while self.monitor_running:
+            names = ["Все устройства"] + sorted(self.device_groups)
+            row = min(row, len(names) - 1)
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            self._safe_addstr(stdscr, 0, 0, "Группы асиков", curses.A_BOLD)
+            if message:
+                self._safe_addstr(stdscr, 1, 0, message)
+            self._safe_addstr(
+                stdscr,
+                h - 2,
+                0,
+                "[Enter]Выбрать [c]Создать [a]Добавить выбранные "
+                "[d]Удалить [r]Исключить [q]Назад",
+                curses.A_REVERSE,
+            )
+            for index, name in enumerate(names):
+                count = (
+                    len(self.devices)
+                    if index == 0
+                    else len(self.device_groups[name])
+                )
+                label = f"{name} ({count})"
+                attr = curses.A_REVERSE if index == row else 0
+                self._safe_addstr(stdscr, 2 + index, 2, label, attr)
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key == -1:
+                await asyncio.sleep(MONITOR_INTERVAL)
+                continue
+            if key in (ord("q"), 27):
+                return
+            if key in (curses.KEY_UP, 259) and row > 0:
+                row -= 1
+            elif key in (curses.KEY_DOWN, 258) and row < len(names) - 1:
+                row += 1
+            elif key in (curses.KEY_ENTER, 10, 13):
+                self.active_group = None if row == 0 else names[row]
+                self.current_row = 0
+                self.scroll_offset = 0
+                return
+            elif key in (ord("c"), ord("n")):
+                name = await self._input_text_dialog(
+                    stdscr, "Название новой группы:"
+                )
+                if name:
+                    devices = set(self.selected_devices)
+                    if not devices:
+                        current = self._get_sorted_devices()
+                        if current and self.current_row < len(current):
+                            devices = {current[self.current_row]["ip"]}
+                    try:
+                        self.assign_devices_to_group(name, devices)
+                        self.active_group = name
+                        return
+                    except ValueError as exc:
+                        message = str(exc)
+            elif key == ord("a"):
+                if row == 0:
+                    message = "Сначала выберите группу."
+                    continue
+                devices = set(self.selected_devices)
+                if not devices:
+                    current = self._get_sorted_devices()
+                    if current and self.current_row < len(current):
+                        devices = {current[self.current_row]["ip"]}
+                try:
+                    if not devices:
+                        raise ValueError("Выберите хотя бы один ASIC.")
+                    self.assign_devices_to_group(names[row], devices)
+                    message = (
+                        f"Добавлено устройств: {len(devices)} "
+                        f"в группу {names[row]}."
+                    )
+                except ValueError as exc:
+                    message = str(exc)
+            elif key == ord("d"):
+                if row > 0:
+                    try:
+                        self.delete_group(names[row])
+                        row = min(row, len(names) - 2)
+                        message = "Группа удалена."
+                    except ValueError as exc:
+                        message = str(exc)
+            elif key == ord("r"):
+                if row > 0:
+                    try:
+                        self.remove_devices_from_group(
+                            names[row], set(self.selected_devices)
+                        )
+                        message = "Выбранные устройства исключены из группы."
+                    except ValueError as exc:
+                        message = str(exc)
+
+    async def _input_text_dialog(self, stdscr, prompt: str) -> str:
+        h, w = stdscr.getmaxyx()
+        value = ""
+        curses.curs_set(1)
+        try:
+            while self.monitor_running:
+                stdscr.erase()
+                self._safe_addstr(
+                    stdscr, max(0, h - 3), 0,
+                    prompt[:max(0, w - 1)], curses.A_REVERSE
+                )
+                self._safe_addstr(
+                    stdscr, max(0, h - 2), 0,
+                    value[:max(0, w - 1)], curses.A_REVERSE
+                )
+                stdscr.move(max(0, h - 2), min(len(value), max(0, w - 1)))
+                stdscr.refresh()
+                try:
+                    key = stdscr.get_wch()
+                except curses.error:
+                    await asyncio.sleep(MONITOR_INTERVAL)
+                    continue
+                if key in (curses.KEY_ENTER, "\n", "\r", 10, 13):
+                    return value.strip()
+                if key in (curses.KEY_BACKSPACE, "\b", "\x7f", 127, 8):
+                    value = value[:-1]
+                elif key in (27, "\x1b"):
+                    return ""
+                elif isinstance(key, str) and key.isprintable():
+                    if len(value) < 32:
+                        value += key
+                elif isinstance(key, int) and 32 <= key <= 126:
+                    if len(value) < 32:
+                        value += chr(key)
+                await asyncio.sleep(MONITOR_INTERVAL)
+        finally:
+            curses.curs_set(0)
+        return ""
+
     def _scroll_fault_chart(self, stdscr, direction: int) -> None:
         total_points = {"day": 24, "week": 7, "month": 30}[self.chart_period]
         page_size = max(1, stdscr.getmaxyx()[0] - 6)
@@ -606,6 +752,58 @@ class DeviceMonitor:
             self.selected_devices = {d['ip'] for d in valid_data}
         else:
             self.selected_devices.clear()
+
+    def resolve_devices(self, values: Optional[List[str]] = None) -> Set[str]:
+        if not values:
+            if self.active_group:
+                return set(self.device_groups.get(self.active_group, set()))
+            return set(self.devices)
+
+        resolved: Set[str] = set()
+        unknown: Set[str] = set()
+        for value in values:
+            if value in self.device_groups:
+                resolved.update(self.device_groups[value])
+            elif value in set(self.devices):
+                resolved.add(value)
+            else:
+                unknown.add(value)
+        if unknown:
+            raise ValueError(f"Unknown devices or groups: {', '.join(sorted(unknown))}")
+        return resolved
+
+    def assign_devices_to_group(self, name: str, devices: Set[str]) -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("Group name must not be empty")
+        if len(name) > 32:
+            raise ValueError("Group name must be at most 32 characters")
+        known = set(self.devices)
+        invalid = devices - known
+        if invalid:
+            raise ValueError(
+                "Unknown devices: " + ", ".join(sorted(invalid))
+            )
+        self.device_groups.setdefault(name, set()).update(devices)
+        save_device_groups(self.device_groups)
+
+    def remove_devices_from_group(self, name: str, devices: Set[str]) -> None:
+        if name not in self.device_groups:
+            raise ValueError(f"Unknown group: {name}")
+        self.device_groups[name].difference_update(devices)
+        if not self.device_groups[name]:
+            del self.device_groups[name]
+            if self.active_group == name:
+                self.active_group = None
+        save_device_groups(self.device_groups)
+
+    def delete_group(self, name: str) -> None:
+        if name not in self.device_groups:
+            raise ValueError(f"Unknown group: {name}")
+        del self.device_groups[name]
+        if self.active_group == name:
+            self.active_group = None
+        save_device_groups(self.device_groups)
 
     def _error_info(self, code: str) -> Tuple[str, Optional[int]]:
         if code in PSU_ERROR_INFO:
@@ -759,6 +957,8 @@ class DeviceMonitor:
             f"Всего: {len(valid_data)} | ON: {online_count} | "
             f"OFF: {offline_count} | RST: {len(self.restarting_devices)}"
         )
+        if self.active_group:
+            header += f" | Группа: {self.active_group}"
         stats = f"Хэшрейт: {total_hashrate:.1f} TH/s | Питание: {total_power/1000:.1f} kW | Темп: {avg_temp:.1f}°C"
         self._safe_addstr(stdscr, 0, 0, header, curses.A_BOLD | curses.color_pair(7))
         self._safe_addstr(stdscr, 1, 0, stats, curses.color_pair(7))
@@ -768,7 +968,7 @@ class DeviceMonitor:
         
         help_text = (
             "[Space]Выбор [a]Все [r]Рестарт [l]LED [m]Режим "
-            "[L]Лимит [P]Пулы [d]Детали [g]График [F]Сброс [q]Выход"
+            "[L]Лимит [P]Пулы [G]Группы [d]Детали [g]График [F]Сброс [q]Выход"
         )
         self._safe_addstr(stdscr, h-1, 0, help_text.ljust(w-1), curses.A_REVERSE)
         stdscr.refresh()
@@ -919,8 +1119,20 @@ class DeviceMonitor:
         stdscr.refresh()
 
     def _get_sorted_devices(self):
+        allowed_ips = (
+            set(self.device_groups.get(self.active_group, set()))
+            if self.active_group
+            else None
+        )
         return sorted(
-            [d for d in self.stats_cache["all_devices"] if isinstance(d, dict)],
+            [
+                d for d in self.stats_cache["all_devices"]
+                if isinstance(d, dict)
+                and (
+                    allowed_ips is None
+                    or d.get("ip") in allowed_ips
+                )
+            ],
             key=lambda x: (x.get('online', False), x.get('hashrate', 0)),
             reverse=True
         )
@@ -1601,6 +1813,54 @@ async def scan_network(network: str) -> List[str]:
     os.replace(temporary_config, CONFIG_FILE)
     print(f"Devices found: {len(devices)}")
     return devices
+
+def save_device_groups(groups: Dict[str, Set[str]]) -> None:
+    payload = {
+        name: sorted(devices, key=ipaddress.IPv4Address)
+        for name, devices in sorted(groups.items())
+    }
+    temporary_config = f"{GROUPS_CONFIG_FILE}.tmp"
+    with open(temporary_config, "w", encoding="utf-8") as config_file:
+        json.dump(payload, config_file, ensure_ascii=False, indent=2)
+        config_file.flush()
+        os.fsync(config_file.fileno())
+    os.replace(temporary_config, GROUPS_CONFIG_FILE)
+
+
+def load_device_groups(devices: List[str]) -> Dict[str, Set[str]]:
+    if not os.path.exists(GROUPS_CONFIG_FILE):
+        return {}
+    try:
+        with open(GROUPS_CONFIG_FILE, "r", encoding="utf-8") as config_file:
+            payload = json.load(config_file)
+        if not isinstance(payload, dict):
+            raise ValueError("Device groups configuration must be a JSON object")
+        known = set(devices)
+        groups: Dict[str, Set[str]] = {}
+        for name, values in payload.items():
+            if not isinstance(name, str) or not name.strip():
+                logging.warning("Ignoring device group with invalid name")
+                continue
+            if not isinstance(values, list):
+                logging.warning("Ignoring invalid members for group %r", name)
+                continue
+            members: Set[str] = set()
+            for value in values:
+                if not isinstance(value, str):
+                    continue
+                try:
+                    ip = str(ipaddress.IPv4Address(value))
+                except ipaddress.AddressValueError:
+                    continue
+                if ip in known:
+                    members.add(ip)
+            if members:
+                groups[name.strip()] = members
+        return groups
+    except Exception as exc:
+        logging.error("Failed to load device groups: %s", exc)
+        return {}
+
 
 def load_devices() -> List[str]:
     try:

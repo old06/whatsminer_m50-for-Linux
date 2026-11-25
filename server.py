@@ -23,6 +23,8 @@ from asic import (
     configure_logging,
     export_fault_report,
     fault_chart_data,
+    load_device_groups,
+    save_device_groups,
     scan_network,
 )
 
@@ -106,6 +108,12 @@ def make_handler(
                 )
                 self._send_json(HTTPStatus.OK, {
                     "updated_at": updated_at,
+                    "groups": {
+                        name: sorted(members)
+                        for name, members in sorted(
+                            monitor.device_groups.items()
+                        )
+                    },
                     "devices": list(
                         monitor.stats_cache.get("all_devices", [])
                     ),
@@ -165,6 +173,33 @@ def make_handler(
 
         def do_POST(self) -> None:
             if self._authorize() is None:
+                return
+            parsed_path = urlsplit(self.path).path
+            if parsed_path.startswith("/api/groups/"):
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                    if not 1 <= content_length <= 65536:
+                        raise ValueError("request body must be 1..65536 bytes")
+                    payload = json.loads(self.rfile.read(content_length))
+                    if not isinstance(payload, dict):
+                        raise ValueError("request body must be a JSON object")
+                    result = asyncio.run_coroutine_threadsafe(
+                        execute_group_action(
+                            monitor, operation_lock, parsed_path, payload
+                        ),
+                        loop,
+                    ).result(timeout=10)
+                    self._send_json(HTTPStatus.OK, result)
+                except (ValueError, ValidationError, json.JSONDecodeError) as exc:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                    )
+                except Exception:
+                    logging.exception("Ошибка изменения групп ASIC")
+                    self._send_json(
+                        HTTPStatus.BAD_GATEWAY,
+                        {"error": "group_operation_failed"},
+                    )
                 return
             route_to_action = {
                 "/api/commands/reboot": "reboot",
@@ -256,6 +291,63 @@ def make_handler(
     return TelemetryHandler
 
 
+async def execute_group_action(
+    monitor: DeviceMonitor,
+    operation_lock: asyncio.Lock,
+    path: str,
+    payload: dict,
+) -> dict:
+    name = payload.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 32:
+        raise ValueError("name must be a 1..32 character string")
+    name = name.strip()
+
+    raw_devices = payload.get("devices", [])
+    if not isinstance(raw_devices, list) or any(
+        not isinstance(value, str) for value in raw_devices
+    ):
+        raise ValueError("devices must be an array of IPv4 addresses")
+    try:
+        devices = {
+            str(ipaddress.IPv4Address(value))
+            for value in raw_devices
+        }
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("devices must contain valid IPv4 addresses") from exc
+    unknown = devices - set(monitor.devices)
+    if unknown:
+        raise ValueError("unknown devices: " + ", ".join(sorted(unknown)))
+
+    async with operation_lock:
+        if path == "/api/groups/assign":
+            if not devices:
+                raise ValueError("devices must not be empty")
+            monitor.device_groups.setdefault(name, set()).update(devices)
+        elif path == "/api/groups/remove":
+            if name not in monitor.device_groups:
+                raise ValueError("unknown group")
+            monitor.device_groups[name].difference_update(devices)
+            if not monitor.device_groups[name]:
+                del monitor.device_groups[name]
+        elif path == "/api/groups/delete":
+            if name not in monitor.device_groups:
+                raise ValueError("unknown group")
+            del monitor.device_groups[name]
+        else:
+            raise ValueError("unsupported group operation")
+        save_device_groups(monitor.device_groups)
+
+    return {
+        "success": True,
+        "groups": {
+            group_name: sorted(members)
+            for group_name, members in sorted(
+                monitor.device_groups.items()
+            )
+        },
+    }
+
+
 async def execute_command(
     monitor: DeviceMonitor,
     operation_lock: asyncio.Lock,
@@ -332,6 +424,7 @@ async def refresh_devices(
         try:
             devices = await scan_network(network)
             monitor.devices = devices
+            monitor.device_groups = load_device_groups(devices)
             logging.info("Обнаружено устройств: %d", len(devices))
         except Exception:
             logging.exception("Ошибка поиска ASIC в сети %s", network)

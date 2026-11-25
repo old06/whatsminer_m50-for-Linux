@@ -64,12 +64,12 @@ def authorized(
 
 
 def _selected_devices(monitor: DeviceMonitor, arguments: List[str]) -> Set[str]:
-    devices = set(arguments) if arguments else set(monitor.devices)
-    invalid = devices - set(monitor.devices)
-    if invalid:
-        raise ValueError(f"Unknown devices: {', '.join(sorted(invalid))}")
+    try:
+        devices = monitor.resolve_devices(arguments)
+    except ValueError:
+        raise
     if not devices:
-        raise ValueError("Device list is empty. Scan the network first.")
+        raise ValueError("Device/group list is empty. Scan the network first.")
     return devices
 
 
@@ -144,8 +144,12 @@ def _help_text() -> str:
         "/reboot [IP ...] — reboot devices\n"
         "/power &lt;0..99999&gt; [IP ...] — set power limit\n"
         "/mode &lt;normal|low|high&gt; [IP ...] — set power mode\n"
+        "/groups — list device groups\n"
+        "/group &lt;name&gt; [IP ...] — assign devices to a group\n"
+        "/ungroup [IP ...] — remove devices from all groups\n"
         "/help — this help\n\n"
-        "Without IP list, command applies to all devices."
+        "Without IP/group list, command applies to all devices. "
+        "IP and group names may be combined."
     )
 
 
@@ -252,6 +256,51 @@ class TelegramBot:
             await update.effective_message.reply_text(f"Error: {exc}")
 
     @authorized
+    async def groups(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self.monitor.device_groups:
+            await update.effective_message.reply_text("No device groups.")
+            return
+        lines = ["<b>Device groups</b>"]
+        for name in sorted(self.monitor.device_groups):
+            members = ", ".join(sorted(self.monitor.device_groups[name]))
+            lines.append(f"<b>{html.escape(name)}</b>: {html.escape(members)}")
+        await update.effective_message.reply_text(
+            "\n".join(lines), parse_mode="HTML"
+        )
+
+    @authorized
+    async def group(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            if not context.args:
+                raise ValueError("Usage: /group <name> [IP ...]")
+            name = context.args[0]
+            devices = _selected_devices(self.monitor, context.args[1:])
+            if not context.args[1:]:
+                raise ValueError("Specify at least one IP address.")
+            self.monitor.assign_devices_to_group(name, devices)
+            await update.effective_message.reply_text(
+                f"Added {len(devices)} device(s) to group {name}. "
+                f"Use /status {name}."
+            )
+        except ValueError as exc:
+            await update.effective_message.reply_text(str(exc))
+
+    @authorized
+    async def ungroup(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        try:
+            devices = _selected_devices(self.monitor, context.args)
+            removed = 0
+            for name in list(self.monitor.device_groups):
+                before = len(self.monitor.device_groups[name])
+                self.monitor.remove_devices_from_group(name, devices)
+                removed += before - len(self.monitor.device_groups.get(name, set()))
+            await update.effective_message.reply_text(
+                f"Removed {removed} device(s) from groups."
+            )
+        except ValueError as exc:
+            await update.effective_message.reply_text(str(exc))
+
+    @authorized
     async def menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = (
             "<b>Telegram Bot Menu</b>\n"
@@ -262,6 +311,9 @@ class TelegramBot:
             "/reboot [IP ...] — reboot devices\n"
             "/power &lt;value&gt; [IP ...] — set power limit\n"
             "/mode normal|low|high [IP ...] — set performance mode\n"
+            "/groups — list device groups\n"
+            "/group &lt;name&gt; [IP ...] — assign devices to a group\n"
+            "/ungroup [IP ...] — remove devices from groups\n"
             "/help — show help text\n"
         )
         await update.effective_message.reply_text(
@@ -339,6 +391,9 @@ def build_application(monitor: DeviceMonitor) -> Application:
     application.add_handler(CommandHandler("power", bot.power))
     application.add_handler(CommandHandler("mode", bot.mode))
     application.add_handler(CommandHandler("powermode", bot.mode))
+    application.add_handler(CommandHandler("groups", bot.groups))
+    application.add_handler(CommandHandler("group", bot.group))
+    application.add_handler(CommandHandler("ungroup", bot.ungroup))
     application.add_handler(CommandHandler("menu", bot.menu))
     application.add_error_handler(_error_handler)
     return application

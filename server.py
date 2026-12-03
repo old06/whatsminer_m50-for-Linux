@@ -114,6 +114,13 @@ def make_handler(
                             monitor.device_groups.items()
                         )
                     },
+                    "group_stats": {
+                        "all": monitor.get_group_stats(),
+                        **{
+                            name: monitor.get_group_stats(name)
+                            for name in sorted(monitor.device_groups)
+                        },
+                    },
                     "devices": list(
                         monitor.stats_cache.get("all_devices", [])
                     ),

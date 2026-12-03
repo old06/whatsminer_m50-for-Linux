@@ -263,7 +263,17 @@ class TelegramBot:
         lines = ["<b>Device groups</b>"]
         for name in sorted(self.monitor.device_groups):
             members = ", ".join(sorted(self.monitor.device_groups[name]))
-            lines.append(f"<b>{html.escape(name)}</b>: {html.escape(members)}")
+            stats = self.monitor.get_group_stats(name)
+            summary = (
+                f"Хэшрейт: {stats['hashrate']:.1f} TH/s; "
+                f"средняя температура: {stats['avg_temp']:.1f}°C; "
+                f"потребление: {stats['power']/1000:.1f} kW"
+            )
+            lines.append(
+                f"<b>{html.escape(name)}</b>: {html.escape(summary)}"
+                f"\nУстройства: {html.escape(members or '-')} "
+                f"(онлайн: {stats['online']}/{stats['devices']})"
+            )
         await update.effective_message.reply_text(
             "\n".join(lines), parse_mode="HTML"
         )

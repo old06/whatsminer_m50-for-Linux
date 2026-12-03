@@ -603,7 +603,15 @@ class DeviceMonitor:
                     if index == 0
                     else len(self.device_groups[name])
                 )
-                label = f"{name} ({count})"
+                stats = self.get_group_stats(
+                    None if index == 0 else name
+                )
+                label = (
+                    f"{name} ({count}) | "
+                    f"Хэш: {stats['hashrate']:.1f} TH/s | "
+                    f"Темп: {stats['avg_temp']:.1f}°C | "
+                    f"Питание: {stats['power']/1000:.1f} kW"
+                )
                 attr = curses.A_REVERSE if index == row else 0
                 self._safe_addstr(stdscr, 2 + index, 2, label, attr)
             stdscr.refresh()
@@ -1375,6 +1383,49 @@ class DeviceMonitor:
             if device.get("ip") in members
         )
         return ", ".join(names) if names else "-"
+
+    def get_group_stats(self, name: Optional[str] = None) -> Dict[str, Any]:
+        if name is None:
+            members = set(self.devices)
+        else:
+            members = set(self.device_groups.get(name, set()))
+
+        devices = [
+            device for device in self.stats_cache.get("all_devices", [])
+            if isinstance(device, dict)
+            and device.get("ip") in members
+        ]
+        online_devices = [
+            device for device in devices
+            if device.get("online")
+            and device.get("ip") not in self.restarting_devices
+        ]
+
+        def numeric(device: Dict, field: str) -> float:
+            try:
+                value = float(device.get(field, 0))
+            except (TypeError, ValueError):
+                return 0.0
+            return value if value >= 0 else 0.0
+
+        hash_rate = sum(numeric(device, "hashrate") for device in online_devices)
+        power = sum(numeric(device, "power") for device in online_devices)
+        temperatures = []
+        for device in online_devices:
+            temperature = numeric(device, "temp")
+            if temperature > 0:
+                temperatures.append(temperature)
+        avg_temp = (
+            sum(temperatures) / len(temperatures)
+            if temperatures else 0.0
+        )
+        return {
+            "hashrate": hash_rate,
+            "avg_temp": avg_temp,
+            "power": power,
+            "devices": len(devices),
+            "online": len(online_devices),
+        }
 
     def _format_device_line(self, device, width, columns=None):
         columns = columns or self._device_table_columns(width)

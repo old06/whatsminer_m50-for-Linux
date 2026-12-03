@@ -41,6 +41,19 @@ MAX_SCAN_ADDRESSES = 65536
 COMMAND_RETRIES = 3
 CONNECTION_TIMEOUT = 15
 READ_TIMEOUT = 50
+DEVICE_SORT_OPTIONS = (
+    ("default", "По умолчанию"),
+    ("group", "Группа"),
+    ("status", "Статус"),
+    ("ip", "IP-адрес"),
+    ("hashrate", "Хэшрейт"),
+    ("errors", "Ошибки"),
+    ("temp", "Температура"),
+    ("power", "Мощность"),
+    ("fans", "Обороты вентиляторов"),
+    ("frequency", "Частота"),
+    ("uptime", "Время работы"),
+)
 FAULT_DB_FILE = os.path.join(BASE_DIR, "asic_faults.sqlite3")
 REPORT_DIR = os.path.join(BASE_DIR, "reports")
 ENCRYPTED_COMMANDS = {'set.miner.pools', 'set.user.change_passwd', 'set.miner.power_percent'}
@@ -405,6 +418,8 @@ class DeviceMonitor:
         self.selected_devices: Set[str] = set()
         self.device_groups: Dict[str, Set[str]] = load_device_groups()
         self.active_group: Optional[str] = None
+        self.sort_mode = "default"
+        self.sort_descending = True
         self.active_tasks: Set[asyncio.Task] = set()
         self.salt_cache: Dict[str, str] = {}
         self.stats_cache = {"all_devices": []}
@@ -489,6 +504,12 @@ class DeviceMonitor:
                 self._toggle_all_devices()
             elif key == ord('G'):
                 await self._show_group_menu(stdscr)
+            elif key == ord('o') and not self.chart_view:
+                await self._show_sort_menu(stdscr)
+            elif key == ord('R') and not self.chart_view:
+                self.sort_descending = not self.sort_descending
+                self.current_row = 0
+                self.scroll_offset = 0
             elif self.chart_view:
                 if key == ord('g'):
                     self.chart_view = False
@@ -696,6 +717,58 @@ class DeviceMonitor:
         finally:
             curses.curs_set(0)
         return ""
+
+    async def _show_sort_menu(self, stdscr) -> None:
+        options = list(DEVICE_SORT_OPTIONS)
+        row = next(
+            (
+                index for index, (mode, _) in enumerate(options)
+                if mode == self.sort_mode
+            ),
+            0,
+        )
+        while self.monitor_running:
+            h, _ = stdscr.getmaxyx()
+            stdscr.erase()
+            active_label = dict(DEVICE_SORT_OPTIONS).get(
+                self.sort_mode, self.sort_mode
+            )
+            direction = "по убыванию" if self.sort_descending else "по возрастанию"
+            self._safe_addstr(
+                stdscr, 0, 0,
+                f"Сортировка: {active_label}, {direction}",
+                curses.A_BOLD,
+            )
+            self._safe_addstr(
+                stdscr, h - 2, 0,
+                "[Enter]Выбрать [r]Изменить направление [q]Назад",
+                curses.A_REVERSE,
+            )
+            for index, (_, label) in enumerate(options):
+                attr = curses.A_REVERSE if index == row else 0
+                self._safe_addstr(stdscr, 2 + index, 2, label, attr)
+            stdscr.refresh()
+
+            key = stdscr.getch()
+            if key == -1:
+                await asyncio.sleep(MONITOR_INTERVAL)
+                continue
+            if key in (ord("q"), 27):
+                return
+            if key in (curses.KEY_UP, 259) and row > 0:
+                row -= 1
+            elif key in (curses.KEY_DOWN, 258) and row < len(options) - 1:
+                row += 1
+            elif key in (curses.KEY_ENTER, 10, 13):
+                self.sort_mode = options[row][0]
+                self.sort_descending = self.sort_mode not in {"group", "ip"}
+                self.current_row = 0
+                self.scroll_offset = 0
+                return
+            elif key == ord("r"):
+                self.sort_descending = not self.sort_descending
+                self.current_row = 0
+                self.scroll_offset = 0
 
     def _scroll_fault_chart(self, stdscr, direction: int) -> None:
         total_points = {"day": 24, "week": 7, "month": 30}[self.chart_period]
@@ -982,6 +1055,11 @@ class DeviceMonitor:
         )
         if self.active_group:
             header += f" | Группа: {self.active_group}"
+        sort_label = dict(DEVICE_SORT_OPTIONS).get(
+            self.sort_mode, self.sort_mode
+        )
+        sort_direction = "↓" if self.sort_descending else "↑"
+        header += f" | Сортировка: {sort_label} {sort_direction}"
         stats = f"Хэшрейт: {total_hashrate:.1f} TH/s | Питание: {total_power/1000:.1f} kW | Темп: {avg_temp:.1f}°C"
         self._safe_addstr(stdscr, 0, 0, header, curses.A_BOLD | curses.color_pair(7))
         self._safe_addstr(stdscr, 1, 0, stats, curses.color_pair(7))
@@ -990,7 +1068,8 @@ class DeviceMonitor:
         self._draw_progress_bars(stdscr, h, w)
         
         help_text = (
-            "[Space]Выбор [a]Все [r]Рестарт [l]LED [m]Режим "
+            "[Space]Выбор [a]Все [o]Сортировка [R]Направление "
+            "[r]Рестарт [l]LED [m]Режим "
             "[L]Лимит [P]Пулы [G]Группы [d]Детали [g]График [F]Сброс [q]Выход"
         )
         self._safe_addstr(stdscr, h-1, 0, help_text.ljust(w-1), curses.A_REVERSE)
@@ -1147,18 +1226,72 @@ class DeviceMonitor:
             if self.active_group
             else None
         )
+        devices = [
+            device for device in self.stats_cache["all_devices"]
+            if isinstance(device, dict)
+            and (
+                allowed_ips is None
+                or device.get("ip") in allowed_ips
+            )
+        ]
+        if self.sort_mode == "default":
+            return sorted(
+                devices,
+                key=lambda device: (
+                    device.get("online", False),
+                    device.get("hashrate", 0),
+                ),
+                reverse=self.sort_descending,
+            )
+
+        sort_keys = {
+            "group": lambda device: self._device_group_names(device).casefold(),
+            "status": lambda device: {
+                "OFFLINE": 0,
+                "ONLINE": 1,
+                "HOT": 2,
+                "ERROR": 3,
+                "CRITICAL": 4,
+                "RST": 5,
+            }.get(self._get_device_status(device), -1),
+            "ip": self._device_ip_sort_key,
+            "hashrate": lambda device: device.get("hashrate", 0),
+            "errors": lambda device: len(device.get("errors", [])),
+            "temp": lambda device: device.get("temp", 0),
+            "power": lambda device: device.get("power", 0),
+            "fans": lambda device: (
+                device.get("fan_in", 0),
+                device.get("fan_out", 0),
+            ),
+            "frequency": lambda device: device.get("target_freq", 0),
+            "uptime": self._device_uptime_seconds,
+        }
+        sort_key = sort_keys.get(self.sort_mode, sort_keys["hashrate"])
         return sorted(
-            [
-                d for d in self.stats_cache["all_devices"]
-                if isinstance(d, dict)
-                and (
-                    allowed_ips is None
-                    or d.get("ip") in allowed_ips
-                )
-            ],
-            key=lambda x: (x.get('online', False), x.get('hashrate', 0)),
-            reverse=True
+            devices, key=sort_key, reverse=self.sort_descending
         )
+
+    @staticmethod
+    def _device_ip_sort_key(device):
+        try:
+            return int(ipaddress.IPv4Address(device.get("ip", "")))
+        except (ipaddress.AddressValueError, TypeError):
+            return -1
+
+    @staticmethod
+    def _device_uptime_seconds(device):
+        uptime = device.get("uptime", "")
+        try:
+            days, remainder = uptime.split("d ", 1)
+            hours, remainder = remainder.split("h ", 1)
+            minutes = remainder.rstrip("m")
+            return (
+                int(days) * 86400
+                + int(hours) * 3600
+                + int(minutes) * 60
+            )
+        except (AttributeError, ValueError):
+            return -1
 
     def _safe_addstr(self, stdscr, y, x, text, attr=0):
         try:

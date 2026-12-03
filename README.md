@@ -184,6 +184,8 @@ TLS-terminating reverse proxy. Do not expose the port directly to the internet.
 | `Space`     | Toggle Selection                 | Select/Deselect the current device              |
 | `a`         | Select/Deselect All              | Toggle selection for all listed devices         |
 | `G`         | Device Groups                    | Open group menu (`c` create, `m` move, `a` add) |
+| `o`         | Sort Devices                     | Choose group, status, IP, hashrate, errors, temperature, power, fans, frequency, or uptime |
+| `R`         | Reverse Sort                     | Toggle ascending/descending order               |
 | `r`         | Reboot Devices                   | Initiate a reboot for all selected devices      |
 | `p`         | Pause Monitoring                 | Pause/Resume real-time data updates             |
 | `l`         | Set LED Mode                     | Change LED indicator settings                   |
@@ -197,6 +199,9 @@ TLS-terminating reverse proxy. Do not expose the port directly to the internet.
 
 Firmware updates, frequency changes, and fan control are intentionally not
 available. Fan speed and target frequency remain visible as read-only telemetry.
+Device sorting defaults to online status and hashrate. Press `o` to choose a
+sort field and `R` to reverse its direction; the current field and direction
+are shown in the curses header.
 In the live monitor, use `1`, `2`, or `3` for day, week, or month. The up/down
 arrows change the selected device; left/right scroll through the chart's dated
 rows. Press `a` to aggregate all devices and `s` to save the displayed scope

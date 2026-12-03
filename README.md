@@ -168,6 +168,9 @@ All management commands require explicit device IPs from the discovered list.
 Factory reset requires the explicit confirmation shown above. Fault history is
 collected by the monitor in `asic_faults.sqlite3`; chart periods are `day`,
 `week`, and `month`, and CSV export includes both raised and cleared events.
+The CSV includes event rows tagged with the device's current group membership,
+followed by per-group summaries. Devices assigned to multiple groups appear
+once per group; unassigned devices are reported under `Без группы`.
 The `asic.py --server` command opens the original curses console; its navigation,
 device selection, detail screen, fault chart, keyboard shortcuts, and management
 dialogs work through the remote server.
@@ -206,7 +209,8 @@ In the live monitor, use `1`, `2`, or `3` for day, week, or month. The up/down
 arrows change the selected device; left/right scroll through the chart's dated
 rows. Press `a` to aggregate all devices and `s` to save the displayed scope
 and period as a CSV report under `reports/`. Reports include UTC and local
-timestamps, device IP, event state, error code, and description.
+timestamps, device IP, event state, error code, and description, plus rows
+summarizing event and device counts per current group.
 
 ## Technologies Used
 

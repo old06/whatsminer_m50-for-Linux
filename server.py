@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -147,7 +148,10 @@ def make_handler(
                         })
                     else:
                         report_path = export_fault_report(
-                            monitor.fault_journal, period, device_ip
+                            monitor.fault_journal,
+                            period,
+                            device_ip,
+                            groups=monitor.device_groups,
                         )
                         with open(report_path, "rb") as report:
                             self._send_bytes(
@@ -160,6 +164,12 @@ def make_handler(
                 except ValueError as exc:
                     self._send_json(
                         HTTPStatus.BAD_REQUEST, {"error": str(exc)}
+                    )
+                except (OSError, RuntimeError, sqlite3.Error):
+                    logging.exception("Не удалось создать CSV-отчёт ошибок")
+                    self._send_json(
+                        HTTPStatus.INTERNAL_SERVER_ERROR,
+                        {"error": "fault_report_failed"},
                     )
                 return
 

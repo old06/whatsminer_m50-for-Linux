@@ -5,12 +5,14 @@ import nmap
 import json
 import hashlib
 import base64
+import math
 import time
 import os
 import logging
 import asyncio
 import ipaddress
 import sqlite3
+import tempfile
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from logging.handlers import TimedRotatingFileHandler
@@ -1091,7 +1093,11 @@ class DeviceMonitor:
     async def export_fault_report(
         self, period: str, ip: Optional[str]
     ) -> str:
-        return export_fault_report(self.fault_journal, period, ip)
+        if self.fault_journal is None:
+            raise RuntimeError("Fault reporting is disabled")
+        return export_fault_report(
+            self.fault_journal, period, ip, groups=self.device_groups
+        )
 
     async def _draw_fault_chart(self, stdscr, devices, height, width):
         stdscr.erase()
@@ -1401,18 +1407,23 @@ class DeviceMonitor:
             and device.get("ip") not in self.restarting_devices
         ]
 
-        def numeric(device: Dict, field: str) -> float:
-            try:
-                value = float(device.get(field, 0))
-            except (TypeError, ValueError):
-                return 0.0
-            return value if value >= 0 else 0.0
-
-        hash_rate = sum(numeric(device, "hashrate") for device in online_devices)
-        power = sum(numeric(device, "power") for device in online_devices)
+        hash_rate = sum(
+            self._numeric_value(
+                device.get("hashrate", 0), device.get("ip", "?"), "hashrate"
+            )
+            for device in online_devices
+        )
+        power = sum(
+            self._numeric_value(
+                device.get("power", 0), device.get("ip", "?"), "power"
+            )
+            for device in online_devices
+        )
         temperatures = []
         for device in online_devices:
-            temperature = numeric(device, "temp")
+            temperature = self._numeric_value(
+                device.get("temp", 0), device.get("ip", "?"), "temp"
+            )
             if temperature > 0:
                 temperatures.append(temperature)
         avg_temp = (
@@ -1549,43 +1560,90 @@ class DeviceMonitor:
             if not isinstance(status_msg, dict):
                 status_msg = {}
 
+            raw_pools = status_msg.get('pools', [])
+            if not isinstance(raw_pools, list):
+                logging.warning("%s: Invalid pools data; ignoring it", ip)
+                raw_pools = []
             pools = []
-            if status_data.get('code') == 0:
-                raw_pools = status_msg.get('pools', [])
-                for p in raw_pools:
-                    pools.append({
-                        "url": p.get('pool', p.get('url', 'N/A')),
-                        "worker": p.get('worker', 'N/A'),
-                        "status": p.get('status', 'N/A'),
-                        "passwd": '***' if p.get('passwd') else 'N/A'
-                    })
+            for pool in raw_pools:
+                if not isinstance(pool, dict):
+                    logging.warning("%s: Ignoring invalid pool entry", ip)
+                    continue
+                pools.append({
+                    "url": pool.get('pool', pool.get('url', 'N/A')),
+                    "worker": pool.get('worker', 'N/A'),
+                    "status": pool.get('status', 'N/A'),
+                    "passwd": '***' if pool.get('passwd') else 'N/A'
+                })
     
             if status_data.get('code') != 0:
                 return {"ip": ip, "online": False, "errors": errors}
 
             summary = status_msg.get('summary', {})
             if not isinstance(summary, dict):
+                logging.warning("%s: Invalid summary data; using defaults", ip)
                 summary = {}
+            miner = static_msg.get('miner')
+            system = static_msg.get('system')
+            if not isinstance(miner, dict):
+                miner = {}
+            if not isinstance(system, dict):
+                system = {}
             
             return {
                 "ip": ip,
                 "online": True,
-                "model": static_msg.get('miner', {}).get('type', 'N/A'),
-                "sn": static_msg.get('miner', {}).get('miner-sn', 'N/A'),
-                "fw_version": static_msg.get('system', {}).get('fwversion', 'N/A'),
-                "hashrate": summary.get('hash-realtime', 0),
-                "temp": summary.get('chip-temp-avg', 0),
-                "fan_in": summary.get('fan-speed-in', 0),
-                "fan_out": summary.get('fan-speed-out', 0),
-                "power": summary.get('power-realtime', 0),
-                "target_freq": summary.get('target-freq', 100),
-                "uptime": self.format_uptime(summary.get('elapsed', 0)),
+                "model": miner.get('type', 'N/A'),
+                "sn": miner.get('miner-sn', 'N/A'),
+                "fw_version": system.get('fwversion', 'N/A'),
+                "hashrate": self._numeric_value(
+                    summary.get('hash-realtime', 0), ip, 'hash-realtime'
+                ),
+                "temp": self._numeric_value(
+                    summary.get('chip-temp-avg', 0), ip, 'chip-temp-avg'
+                ),
+                "fan_in": self._numeric_value(
+                    summary.get('fan-speed-in', 0), ip, 'fan-speed-in'
+                ),
+                "fan_out": self._numeric_value(
+                    summary.get('fan-speed-out', 0), ip, 'fan-speed-out'
+                ),
+                "power": self._numeric_value(
+                    summary.get('power-realtime', 0), ip, 'power-realtime'
+                ),
+                "target_freq": self._numeric_value(
+                    summary.get('target-freq', 100), ip, 'target-freq', 100
+                ),
+                "uptime": self.format_uptime(int(self._numeric_value(
+                    summary.get('elapsed', 0), ip, 'elapsed'
+                ))),
                 "pools": pools,
                 "errors": errors,
             }
         except Exception as e:
             logging.error(f"{ip}: Ошибка получения данных: {str(e)}")
             return {"ip": ip, "online": False}
+
+    @staticmethod
+    def _numeric_value(
+        value: Any, ip: str, field: str, default: float = 0.0
+    ) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            number = None
+        if (
+            number is None
+            or isinstance(value, bool)
+            or not math.isfinite(number)
+            or number < 0
+        ):
+            logging.warning(
+                "%s: Invalid %s value %r; using %s",
+                ip, field, value, default,
+            )
+            return default
+        return number
 
     async def reboot_devices(self) -> int:
         if not self.selected_devices:
@@ -2151,8 +2209,14 @@ def export_fault_report(
     period: str,
     ip: Optional[str] = None,
     report_dir: str = REPORT_DIR,
+    groups: Optional[Dict[str, Set[str]]] = None,
 ) -> str:
     bucket_start, until, _, _, _ = fault_chart_window(period)
+    if ip is not None:
+        try:
+            ip = str(ipaddress.IPv4Address(ip))
+        except (ipaddress.AddressValueError, TypeError) as exc:
+            raise ValueError(f"Invalid IPv4 address: {ip}") from exc
     os.makedirs(report_dir, exist_ok=True)
     scope = "all" if ip is None else ip.replace(".", "-")
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -2160,18 +2224,133 @@ def export_fault_report(
         report_dir, f"fault_report_{scope}_{period}_{timestamp}.csv"
     )
     events = journal.events_between(bucket_start, until, ip)
-    with open(report_path, "w", newline="", encoding="utf-8-sig") as report:
-        writer = csv.writer(report)
-        writer.writerow((
-            "datetime_utc", "datetime_local", "ip", "state", "code",
-            "description",
-        ))
-        for event_ip, occurred_at, state, code, description in events:
-            utc_time = datetime.fromisoformat(occurred_at)
-            local_time = utc_time.astimezone().strftime("%d.%m.%Y %H:%M:%S")
+
+    group_by_ip: Dict[str, List[str]] = {}
+    group_members = groups or {}
+    group_names = sorted(
+        name for name, members in group_members.items()
+        if ip is None or ip in members
+    )
+    for group_name in group_names:
+        for member_ip in group_members[group_name]:
+            group_by_ip.setdefault(member_ip, []).append(group_name)
+
+    ungrouped_key = ("ungrouped", "")
+    group_summaries: Dict[Tuple[str, str], Dict[str, Any]] = {
+        ("configured", name): {
+            "events": 0,
+            "devices": set(),
+            "raised": 0,
+            "cleared": 0,
+        }
+        for name in group_names
+    }
+    group_summaries[ungrouped_key] = {
+        "events": 0,
+        "devices": set(),
+        "raised": 0,
+        "cleared": 0,
+    }
+
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            newline="",
+            encoding="utf-8-sig",
+            dir=report_dir,
+            prefix=".fault_report_",
+            suffix=".tmp",
+            delete=False,
+        ) as report:
+            temporary_path = report.name
+            writer = csv.writer(report)
             writer.writerow((
-                occurred_at, local_time, event_ip, state, code, description
+                "record_type", "group_at_export", "group_type",
+                "datetime_utc", "datetime_local", "ip", "state", "code",
+                "description", "event_count", "device_count",
+                "raised_count", "cleared_count",
             ))
+            for event_ip, occurred_at, state, code, description in events:
+                memberships = [
+                    ("configured", name)
+                    for name in group_by_ip.get(event_ip, [])
+                ] or [ungrouped_key]
+                utc_time = datetime.fromisoformat(occurred_at)
+                local_time = utc_time.astimezone().strftime(
+                    "%d.%m.%Y %H:%M:%S"
+                )
+                for group_type, group_name in memberships:
+                    summary = group_summaries.setdefault(
+                        (group_type, group_name),
+                        {
+                            "events": 0,
+                            "devices": set(),
+                            "raised": 0,
+                            "cleared": 0,
+                        },
+                    )
+                    summary["events"] += 1
+                    summary["devices"].add(event_ip)
+                    if state == "raised":
+                        summary["raised"] += 1
+                    elif state == "cleared":
+                        summary["cleared"] += 1
+                    writer.writerow((
+                        "event",
+                        group_name or "Без группы",
+                        group_type,
+                        occurred_at,
+                        local_time,
+                        event_ip,
+                        state,
+                        code,
+                        description,
+                        "",
+                        "",
+                        "",
+                        "",
+                    ))
+
+            for (group_type, group_name), summary in sorted(
+                group_summaries.items(),
+                key=lambda item: (
+                    item[0][0] == "ungrouped",
+                    item[0][1].casefold(),
+                ),
+            ):
+                writer.writerow((
+                    "group_summary",
+                    group_name or "Без группы",
+                    group_type,
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    summary["events"],
+                    len(summary["devices"]),
+                    summary["raised"],
+                    summary["cleared"],
+                ))
+            report.flush()
+            os.fsync(report.fileno())
+
+        os.replace(temporary_path, report_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.warning(
+                    "Failed to remove temporary report file %s",
+                    temporary_path,
+                    exc_info=True,
+                )
     return report_path
 
 

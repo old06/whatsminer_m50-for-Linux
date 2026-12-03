@@ -323,12 +323,23 @@ async def execute_group_action(
             if not devices:
                 raise ValueError("devices must not be empty")
             monitor.device_groups.setdefault(name, set()).update(devices)
+        elif path == "/api/groups/create":
+            if name in monitor.device_groups:
+                raise ValueError("group already exists")
+            monitor.device_groups[name] = set()
+        elif path == "/api/groups/move":
+            if name not in monitor.device_groups:
+                raise ValueError("unknown group")
+            if not devices:
+                raise ValueError("devices must not be empty")
+            for group_name, members in monitor.device_groups.items():
+                if group_name != name:
+                    members.difference_update(devices)
+            monitor.device_groups[name].update(devices)
         elif path == "/api/groups/remove":
             if name not in monitor.device_groups:
                 raise ValueError("unknown group")
             monitor.device_groups[name].difference_update(devices)
-            if not monitor.device_groups[name]:
-                del monitor.device_groups[name]
         elif path == "/api/groups/delete":
             if name not in monitor.device_groups:
                 raise ValueError("unknown group")
@@ -424,7 +435,7 @@ async def refresh_devices(
         try:
             devices = await scan_network(network)
             monitor.devices = devices
-            monitor.device_groups = load_device_groups(devices)
+            monitor.device_groups = load_device_groups()
             logging.info("Обнаружено устройств: %d", len(devices))
         except Exception:
             logging.exception("Ошибка поиска ASIC в сети %s", network)

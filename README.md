@@ -91,12 +91,12 @@ ASIC Monitor is a command-line interface (CLI) tool for monitoring and managing 
     `/status` returns a nicely formatted list, sorts devices by hashrate, and shows total hashrate, power consumption, and average temperature.
     When a temperature threshold is exceeded, it includes an overheat warning.
 
-    Devices can be divided into persistent groups. In the curses console, select
-    devices with `Space`, press `G` and then `c` to create a group, and enter its
-    name (Russian names are supported). If no devices are selected, the current
-    device is added to the new group. To add devices to an existing group, select
-    the ASICs in the main list, press `G`, highlight the group, and press `a`.
-    Use `Enter` in the group menu to filter the list. In Telegram, use
+    Devices can be divided into persistent groups. The curses device list shows
+    each ASIC's group membership. Press `G`, then `c` to create an empty group;
+    to populate it, return to all devices, select ASICs with `Space`, open `G`,
+    highlight the group, and press `m` to move them there (or `a` to add them
+    without removing other memberships). Use `Enter` to filter the list by a
+    group. In Telegram, use
     `/group <name> <IP ...>`, `/groups`, and `/ungroup [IP ...]`; status and
     management commands accept a group name instead of a list of IP addresses.
 
@@ -183,7 +183,7 @@ TLS-terminating reverse proxy. Do not expose the port directly to the internet.
 | `↑` / `↓`   | Navigate                         | Move selection up/down                          |
 | `Space`     | Toggle Selection                 | Select/Deselect the current device              |
 | `a`         | Select/Deselect All              | Toggle selection for all listed devices         |
-| `G`         | Device Groups                    | Open group menu (`c` create, `a` add selected)  |
+| `G`         | Device Groups                    | Open group menu (`c` create, `m` move, `a` add) |
 | `r`         | Reboot Devices                   | Initiate a reboot for all selected devices      |
 | `p`         | Pause Monitoring                 | Pause/Resume real-time data updates             |
 | `l`         | Set LED Mode                     | Change LED indicator settings                   |

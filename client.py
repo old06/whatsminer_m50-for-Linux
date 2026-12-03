@@ -205,6 +205,24 @@ def create_remote_monitor(server_url: str, token: str):
             ):
                 raise ValueError("Remote group assignment failed")
 
+        def create_group(self, name: str) -> None:
+            if not name.strip():
+                raise ValueError("Group name must not be empty")
+            if not self._apply_remote_group_action(
+                "create", name.strip(), set()
+            ):
+                raise ValueError("Remote group creation failed")
+
+        def move_devices_to_group(
+            self, name: str, devices: set
+        ) -> None:
+            if not devices:
+                raise ValueError("Select at least one device")
+            if not self._apply_remote_group_action(
+                "move", name, devices
+            ):
+                raise ValueError("Remote device move failed")
+
         def remove_devices_from_group(
             self, name: str, devices: set
         ) -> None:

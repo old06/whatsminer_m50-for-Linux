@@ -403,9 +403,7 @@ class DeviceMonitor:
         self.scroll_offset = 0
         self.monitor_paused = False
         self.selected_devices: Set[str] = set()
-        self.device_groups: Dict[str, Set[str]] = (
-            load_device_groups(devices) if devices else {}
-        )
+        self.device_groups: Dict[str, Set[str]] = load_device_groups()
         self.active_group: Optional[str] = None
         self.active_tasks: Set[asyncio.Task] = set()
         self.salt_cache: Dict[str, str] = {}
@@ -574,7 +572,7 @@ class DeviceMonitor:
                 stdscr,
                 h - 2,
                 0,
-                "[Enter]Выбрать [c]Создать [a]Добавить выбранные "
+                "[Enter]Выбрать [c]Пустая группа [a]Добавить [m]Переместить "
                 "[d]Удалить [r]Исключить [q]Назад",
                 curses.A_REVERSE,
             )
@@ -609,18 +607,14 @@ class DeviceMonitor:
                     stdscr, "Название новой группы:"
                 )
                 if name:
-                    devices = set(self.selected_devices)
-                    if not devices:
-                        current = self._get_sorted_devices()
-                        if current and self.current_row < len(current):
-                            devices = {current[self.current_row]["ip"]}
                     try:
-                        self.assign_devices_to_group(name, devices)
-                        self.active_group = name
-                        return
+                        self.create_group(name)
+                        names = ["Все устройства"] + sorted(self.device_groups)
+                        row = names.index(name)
+                        message = f"Создана пустая группа: {name}."
                     except ValueError as exc:
                         message = str(exc)
-            elif key == ord("a"):
+            elif key in (ord("a"), ord("m")):
                 if row == 0:
                     message = "Сначала выберите группу."
                     continue
@@ -632,11 +626,18 @@ class DeviceMonitor:
                 try:
                     if not devices:
                         raise ValueError("Выберите хотя бы один ASIC.")
-                    self.assign_devices_to_group(names[row], devices)
-                    message = (
-                        f"Добавлено устройств: {len(devices)} "
-                        f"в группу {names[row]}."
-                    )
+                    if key == ord("m"):
+                        self.move_devices_to_group(names[row], devices)
+                        message = (
+                            f"Перемещено устройств: {len(devices)} "
+                            f"в группу {names[row]}."
+                        )
+                    else:
+                        self.assign_devices_to_group(names[row], devices)
+                        message = (
+                            f"Добавлено устройств: {len(devices)} "
+                            f"в группу {names[row]}."
+                        )
                 except ValueError as exc:
                     message = str(exc)
             elif key == ord("d"):
@@ -772,12 +773,23 @@ class DeviceMonitor:
             raise ValueError(f"Unknown devices or groups: {', '.join(sorted(unknown))}")
         return resolved
 
-    def assign_devices_to_group(self, name: str, devices: Set[str]) -> None:
+    def _validate_group_name(self, name: str) -> str:
         name = name.strip()
         if not name:
             raise ValueError("Group name must not be empty")
         if len(name) > 32:
             raise ValueError("Group name must be at most 32 characters")
+        return name
+
+    def create_group(self, name: str) -> None:
+        name = self._validate_group_name(name)
+        if name in self.device_groups:
+            raise ValueError(f"Group already exists: {name}")
+        self.device_groups[name] = set()
+        save_device_groups(self.device_groups)
+
+    def assign_devices_to_group(self, name: str, devices: Set[str]) -> None:
+        name = self._validate_group_name(name)
         known = set(self.devices)
         invalid = devices - known
         if invalid:
@@ -787,14 +799,25 @@ class DeviceMonitor:
         self.device_groups.setdefault(name, set()).update(devices)
         save_device_groups(self.device_groups)
 
+    def move_devices_to_group(self, name: str, devices: Set[str]) -> None:
+        if name not in self.device_groups:
+            raise ValueError(f"Unknown group: {name}")
+        known = set(self.devices)
+        invalid = devices - known
+        if invalid:
+            raise ValueError(
+                "Unknown devices: " + ", ".join(sorted(invalid))
+            )
+        for group_name, members in self.device_groups.items():
+            if group_name != name:
+                members.difference_update(devices)
+        self.device_groups[name].update(devices)
+        save_device_groups(self.device_groups)
+
     def remove_devices_from_group(self, name: str, devices: Set[str]) -> None:
         if name not in self.device_groups:
             raise ValueError(f"Unknown group: {name}")
         self.device_groups[name].difference_update(devices)
-        if not self.device_groups[name]:
-            del self.device_groups[name]
-            if self.active_group == name:
-                self.active_group = None
         save_device_groups(self.device_groups)
 
     def delete_group(self, name: str) -> None:
@@ -1178,6 +1201,7 @@ class DeviceMonitor:
         columns = [
             ("STATUS", 8, lambda device: self._get_device_status(device), "<"),
             ("IP", 15, lambda device: device.get("ip", "N/A"), "<"),
+            ("GROUP", 12, self._device_group_names, "<"),
             ("ERR", 5, lambda device: len(device.get("errors", [])), ">"),
             ("TEMP C", 8, lambda device: f"{device.get('temp', 0):.1f}", ">"),
             ("HASH TH/s", 10, lambda device: f"{device.get('hashrate', 0):.1f}", ">"),
@@ -1211,6 +1235,13 @@ class DeviceMonitor:
             label, _, value, align = columns[1]
             columns[1] = (label, ip_width, value, align)
         return columns
+
+    def _device_group_names(self, device):
+        names = sorted(
+            name for name, members in self.device_groups.items()
+            if device.get("ip") in members
+        )
+        return ", ".join(names) if names else "-"
 
     def _format_device_line(self, device, width, columns=None):
         columns = columns or self._device_table_columns(width)
@@ -1827,7 +1858,7 @@ def save_device_groups(groups: Dict[str, Set[str]]) -> None:
     os.replace(temporary_config, GROUPS_CONFIG_FILE)
 
 
-def load_device_groups(devices: List[str]) -> Dict[str, Set[str]]:
+def load_device_groups() -> Dict[str, Set[str]]:
     if not os.path.exists(GROUPS_CONFIG_FILE):
         return {}
     try:
@@ -1835,7 +1866,6 @@ def load_device_groups(devices: List[str]) -> Dict[str, Set[str]]:
             payload = json.load(config_file)
         if not isinstance(payload, dict):
             raise ValueError("Device groups configuration must be a JSON object")
-        known = set(devices)
         groups: Dict[str, Set[str]] = {}
         for name, values in payload.items():
             if not isinstance(name, str) or not name.strip():
@@ -1852,10 +1882,8 @@ def load_device_groups(devices: List[str]) -> Dict[str, Set[str]]:
                     ip = str(ipaddress.IPv4Address(value))
                 except ipaddress.AddressValueError:
                     continue
-                if ip in known:
-                    members.add(ip)
-            if members:
-                groups[name.strip()] = members
+                members.add(ip)
+            groups[name.strip()] = members
         return groups
     except Exception as exc:
         logging.error("Failed to load device groups: %s", exc)

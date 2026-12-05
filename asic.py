@@ -1518,12 +1518,24 @@ class DeviceMonitor:
                 continue
 
             try:
-                tasks = [self.get_device_data(ip) for ip in self.devices]
+                device_ips = list(self.devices)
+                tasks = [self.get_device_data(ip) for ip in device_ips]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
-                valid_results = [
-                    result for result in results
-                    if not isinstance(result, Exception)
-                ]
+                valid_results = []
+                for ip, result in zip(device_ips, results):
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if isinstance(result, Exception):
+                        logging.error(
+                            "%s: Ошибка опроса ASIC: %s",
+                            ip,
+                            result,
+                            exc_info=(
+                                type(result), result, result.__traceback__
+                            ),
+                        )
+                        result = {"ip": ip, "online": False}
+                    valid_results.append(result)
                 for device in valid_results:
                     self.fault_journal.record_snapshot(device)
                 
@@ -2143,14 +2155,34 @@ async def scan_network(network: str) -> List[str]:
         except (KeyError, TypeError, ValueError):
             logging.warning("Ignoring invalid scan result host: %r", host)
 
-    devices = sorted(set(devices), key=ipaddress.IPv4Address)
+    discovered_devices = set(devices)
+    known_devices = set(load_devices())
+    for members in load_device_groups().values():
+        known_devices.update(members)
+    known_devices = {
+        ip for ip in known_devices
+        if ipaddress.IPv4Address(ip) in parsed_network
+    }
+    devices = sorted(
+        discovered_devices | known_devices,
+        key=ipaddress.IPv4Address,
+    )
+    logging.info(
+        "Сканирование %s: доступно %d, всего известных ASIC %d",
+        parsed_network,
+        len(discovered_devices),
+        len(devices),
+    )
     temporary_config = f"{CONFIG_FILE}.tmp"
     with open(temporary_config, "w", encoding="utf-8") as f:
         json.dump(devices, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary_config, CONFIG_FILE)
-    print(f"Devices found: {len(devices)}")
+    print(
+        f"Online devices found: {len(discovered_devices)}; "
+        f"known devices retained: {len(devices)}"
+    )
     return devices
 
 def save_device_groups(groups: Dict[str, Set[str]]) -> None:

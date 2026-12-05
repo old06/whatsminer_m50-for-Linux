@@ -38,6 +38,7 @@ ACCOUNTS = {
 MONITOR_INTERVAL = 0.05
 STATS_UPDATE_INTERVAL = 1
 REBOOT_DURATION = 60
+POWER_LIMIT_VERIFY_TIMEOUT = REBOOT_DURATION + 30
 MAX_CONCURRENT_OPS = 10
 MAX_SCAN_ADDRESSES = 65536
 COMMAND_RETRIES = 3
@@ -432,6 +433,7 @@ class DeviceMonitor:
         self.lock = None
         self.api_semaphore = asyncio.Semaphore(MAX_CONCURRENT_OPS)
         self.restarting_devices: Set[str] = set()
+        self.pending_power_limits: Dict[str, Tuple[int, float]] = {}
         self.detailed_view = False  # Режим детального просмотра устройства
         self.chart_view = False
         self.chart_period = "day"
@@ -1179,6 +1181,11 @@ class DeviceMonitor:
             f"Температура: {device.get('temp', 0):.1f}°C",
             f"Хэшрейт: {device.get('hashrate', 0):.1f} TH/s",
             f"Питание: {device.get('power', 0)/1000:.1f} kW",
+            (
+                f"Лимит питания: {device['power_limit']:.0f} W"
+                if isinstance(device.get("power_limit"), (int, float))
+                else "Лимит питания: N/A"
+            ),
             f"Вентиляторы: {device.get('fan_in', 0)}/{device.get('fan_out', 0)} RPM",
             f"Частота: {device.get('target_freq', 0)}%"
         ]
@@ -1186,7 +1193,7 @@ class DeviceMonitor:
         for i, row in enumerate(rows):
             self._safe_addstr(stdscr, 3 + i, 0, row, curses.color_pair(7))
         
-        error_y = 13
+        error_y = 3 + len(rows)
         self._safe_addstr(stdscr, error_y, 0, "-" * (w - 1), curses.color_pair(7))
         error_y += 1
         errors = device.get("errors", [])
@@ -1522,6 +1529,7 @@ class DeviceMonitor:
                 
                 async with self.lock:
                     self.stats_cache["all_devices"] = valid_results
+                self._verify_pending_power_limits(valid_results)
                 self.last_stat_update = time.time()
             except Exception as e:
                 logging.error(f"Ошибка обновления статистики: {str(e)}")
@@ -1539,6 +1547,7 @@ class DeviceMonitor:
                 "fan_in": 0,
                 "fan_out": 0,
                 "power": 0,
+                "power_limit": None,
                 "target_freq": 0,
                 "uptime": "RESTARTING"
             }
@@ -1611,6 +1620,12 @@ class DeviceMonitor:
                 "power": self._numeric_value(
                     summary.get('power-realtime', 0), ip, 'power-realtime'
                 ),
+                "power_limit": (
+                    self._numeric_value(
+                        summary['power-limit'], ip, 'power-limit'
+                    )
+                    if 'power-limit' in summary else None
+                ),
                 "target_freq": self._numeric_value(
                     summary.get('target-freq', 100), ip, 'target-freq', 100
                 ),
@@ -1644,6 +1659,43 @@ class DeviceMonitor:
             )
             return default
         return number
+
+    def _verify_pending_power_limits(self, devices: List[Dict]) -> None:
+        now = time.monotonic()
+        current_by_ip = {
+            device.get("ip"): device
+            for device in devices
+            if isinstance(device, dict)
+        }
+        for ip, (expected, deadline) in list(
+            self.pending_power_limits.items()
+        ):
+            device = current_by_ip.get(ip)
+            actual = (
+                device.get("power_limit")
+                if device and device.get("online")
+                else None
+            )
+            if actual == expected:
+                logging.info(
+                    "%s: Лимит питания %sW подтверждён по телеметрии",
+                    ip, expected,
+                )
+                self.pending_power_limits.pop(ip, None)
+            elif now >= deadline:
+                actual_label = (
+                    f"{actual}W" if actual is not None
+                    else "значение недоступно"
+                )
+                logging.error(
+                    "%s: Лимит питания %sW не подтверждён за %s с "
+                    "(текущее значение: %s)",
+                    ip,
+                    expected,
+                    POWER_LIMIT_VERIFY_TIMEOUT,
+                    actual_label,
+                )
+                self.pending_power_limits.pop(ip, None)
 
     async def reboot_devices(self) -> int:
         if not self.selected_devices:
@@ -2027,10 +2079,24 @@ class DeviceMonitor:
                 "param": power
             })
             if response.get('code') == 0:
-                logging.info(f"{ip}: Лимит питания установлен на {power}W")
+                self.pending_power_limits[ip] = (
+                    power,
+                    time.monotonic() + POWER_LIMIT_VERIFY_TIMEOUT,
+                )
+                logging.info(
+                    "%s: Команда установки лимита %sW принята; "
+                    "ожидается перезапуск и проверка по телеметрии",
+                    ip, power,
+                )
                 success_count += 1
             else:
-                logging.error(f"{ip}: Ошибка установки лимита питания")
+                logging.error(
+                    "%s: Ошибка установки лимита питания "
+                    "(код %r, ответ %r)",
+                    ip,
+                    response.get("code"),
+                    response.get("msg"),
+                )
         return success_count == len(self.selected_devices)
 
     async def factory_reset(self) -> bool:

@@ -168,6 +168,9 @@ All management commands require explicit device IPs from the discovered list.
 Factory reset requires the explicit confirmation shown above. Fault history is
 collected by the monitor in `asic_faults.sqlite3`; chart periods are `day`,
 `week`, and `month`, and CSV export includes both raised and cleared events.
+The power limit is a maximum in watts, not a target for real-time consumption;
+the miner restarts to apply it. The monitor confirms the configured value from
+telemetry and logs a timeout if the requested limit is not observed.
 The CSV includes event rows tagged with the device's current group membership,
 followed by per-group summaries. Devices assigned to multiple groups appear
 once per group; unassigned devices are reported under `Без группы`.

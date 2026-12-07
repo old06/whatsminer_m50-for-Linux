@@ -13,6 +13,8 @@ import asyncio
 import ipaddress
 import sqlite3
 import tempfile
+import urllib.error
+import urllib.request
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from logging.handlers import TimedRotatingFileHandler
@@ -37,6 +39,7 @@ ACCOUNTS = {
 }
 MONITOR_INTERVAL = 0.05
 STATS_UPDATE_INTERVAL = 1
+MARKET_UPDATE_INTERVAL = 300
 REBOOT_DURATION = 60
 POWER_LIMIT_VERIFY_TIMEOUT = REBOOT_DURATION + 30
 MAX_CONCURRENT_OPS = 10
@@ -426,6 +429,12 @@ class DeviceMonitor:
         self.active_tasks: Set[asyncio.Task] = set()
         self.salt_cache: Dict[str, str] = {}
         self.stats_cache = {"all_devices": []}
+        self.market_cache: Dict[str, Optional[float]] = {
+            "btc_usd": None,
+            "btc_change_24h": None,
+            "difficulty": None,
+            "difficulty_change": None,
+        }
         self.operation_queue = None
         self.pending_operation_devices: Set[str] = set()
         self.operation_progress: Dict[str, Tuple] = {}
@@ -449,7 +458,8 @@ class DeviceMonitor:
         if not self.active_tasks:
             self.active_tasks.update({
                 asyncio.create_task(self._update_progress_bars()),
-                asyncio.create_task(self._update_stats())
+                asyncio.create_task(self._update_stats()),
+                asyncio.create_task(self._update_market_stats()),
             })
             self.active_tasks.update(
                 asyncio.create_task(
@@ -1035,7 +1045,7 @@ class DeviceMonitor:
             self.current_row = min(self.current_row, len(valid_data) - 1)
             self.scroll_offset = min(
                 self.scroll_offset,
-                max(0, len(valid_data) - max(1, h - 8)),
+                max(0, len(valid_data) - max(1, h - 9)),
             )
         else:
             self.current_row = 0
@@ -1075,6 +1085,28 @@ class DeviceMonitor:
         stats = f"Хэшрейт: {total_hashrate:.1f} TH/s | Питание: {total_power/1000:.1f} kW | Темп: {avg_temp:.1f}°C"
         self._safe_addstr(stdscr, 0, 0, header, curses.A_BOLD | curses.color_pair(7))
         self._safe_addstr(stdscr, 1, 0, stats, curses.color_pair(7))
+        market = self.market_cache
+        btc_usd = market.get("btc_usd")
+        btc_change = market.get("btc_change_24h")
+        difficulty = market.get("difficulty")
+        difficulty_change = market.get("difficulty_change")
+
+        btc_text = "BTC: —"
+        if btc_usd is not None:
+            btc_text = f"BTC: ${btc_usd:,.2f}"
+            if btc_change is not None:
+                btc_text += f" ({btc_change:+.2f}% за 24ч)"
+
+        difficulty_text = "Сложность сети: —"
+        if difficulty is not None:
+            difficulty_text = f"Сложность сети: {difficulty / 1e12:.2f}T"
+            if difficulty_change is not None:
+                difficulty_text += (
+                    f" ({difficulty_change:+.2f}% с пред. корректировки)"
+                )
+
+        market_text = f"{btc_text} | {difficulty_text}"
+        self._safe_addstr(stdscr, 2, 0, market_text, curses.color_pair(3))
         
         self._draw_devices_list(stdscr, h, w, valid_data)
         self._draw_progress_bars(stdscr, h, w)
@@ -1324,8 +1356,8 @@ class DeviceMonitor:
             pass
 
     def _draw_devices_list(self, stdscr, h, w, devices):
-        max_visible_rows = max(0, h - 8)
-        start_row = 3
+        max_visible_rows = max(0, h - 9)
+        start_row = 4
         columns = self._device_table_columns(w)
         header = " | ".join(
             label[:column_width].center(column_width)
@@ -1510,6 +1542,62 @@ class DeviceMonitor:
                     if progress >= 1.0 and stage == "final":
                         self.operation_progress.pop(ip, None)
             await asyncio.sleep(0.1)
+
+    @staticmethod
+    def _fetch_json(url: str) -> Dict:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "ASIC-Monitor/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    async def _update_market_stats(self):
+        while self.monitor_running:
+            try:
+                market = await asyncio.to_thread(
+                    self._fetch_json,
+                    "https://api.coingecko.com/api/v3/simple/price"
+                    "?ids=bitcoin&vs_currencies=usd&include_24hr_change=true",
+                )
+                bitcoin = market.get("bitcoin", {})
+                btc_usd = bitcoin.get("usd")
+                btc_change_24h = bitcoin.get("usd_24h_change")
+
+                hashrate = await asyncio.to_thread(
+                    self._fetch_json,
+                    "https://mempool.space/api/v1/mining/hashrate/3d",
+                )
+                difficulty_data = await asyncio.to_thread(
+                    self._fetch_json,
+                    "https://mempool.space/api/v1/difficulty-adjustment",
+                )
+
+                async with self.lock:
+                    self.market_cache = {
+                        "btc_usd": (
+                            float(btc_usd) if btc_usd is not None else None
+                        ),
+                        "btc_change_24h": (
+                            float(btc_change_24h)
+                            if btc_change_24h is not None
+                            else None
+                        ),
+                        "difficulty": (
+                            float(hashrate["currentDifficulty"])
+                            if hashrate.get("currentDifficulty") is not None
+                            else None
+                        ),
+                        "difficulty_change": (
+                            float(difficulty_data["previousRetarget"])
+                            if difficulty_data.get("previousRetarget") is not None
+                            else None
+                        ),
+                    }
+            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+                    json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                logging.warning("Ошибка обновления данных BTC и сети: %s", exc)
+            await asyncio.sleep(MARKET_UPDATE_INTERVAL)
 
     async def _update_stats(self):
         while self.monitor_running:

@@ -93,9 +93,16 @@ def create_remote_monitor(server_url: str, token: str):
             if self.lock is None:
                 self.lock = asyncio.Lock()
             if not self.active_tasks:
-                self.active_tasks.add(asyncio.create_task(
-                    self._update_stats(), name="remote-telemetry-poller"
-                ))
+                self.active_tasks.update({
+                    asyncio.create_task(
+                        self._update_stats(),
+                        name="remote-telemetry-poller",
+                    ),
+                    asyncio.create_task(
+                        self._update_market_stats(),
+                        name="remote-market-poller",
+                    ),
+                })
 
         async def _update_stats(self):
             while self.monitor_running:

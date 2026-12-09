@@ -1091,18 +1091,18 @@ class DeviceMonitor:
         difficulty = market.get("difficulty")
         difficulty_change = market.get("difficulty_change")
 
-        btc_text = "BTC: —"
+        btc_text = "BTC —"
         if btc_usd is not None:
-            btc_text = f"BTC: ${btc_usd:,.2f}"
+            btc_text = f"BTC ${btc_usd:,.0f}"
             if btc_change is not None:
-                btc_text += f" ({btc_change:+.2f}% за 24ч)"
+                btc_text += f" ({btc_change:+.2f}%/24ч)"
 
-        difficulty_text = "Сложность сети: —"
+        difficulty_text = "Diff —"
         if difficulty is not None:
-            difficulty_text = f"Сложность сети: {difficulty / 1e12:.2f}T"
+            difficulty_text = f"Diff {difficulty / 1e12:.2f}T"
             if difficulty_change is not None:
                 difficulty_text += (
-                    f" ({difficulty_change:+.2f}% с пред. корректировки)"
+                    f" ({difficulty_change:+.2f}%)"
                 )
 
         market_text = f"{btc_text} | {difficulty_text}"

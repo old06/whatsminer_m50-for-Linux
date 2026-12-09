@@ -1552,51 +1552,109 @@ class DeviceMonitor:
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read().decode("utf-8"))
 
+    @staticmethod
+    def _fetch_text(url: str) -> str:
+        request = urllib.request.Request(
+            url,
+            headers={"User-Agent": "ASIC-Monitor/1.0"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return response.read().decode("utf-8").strip()
+
     async def _update_market_stats(self):
         while self.monitor_running:
             try:
-                market = await asyncio.to_thread(
-                    self._fetch_json,
-                    "https://api.coingecko.com/api/v3/simple/price"
-                    "?ids=bitcoin&vs_currencies=usd&include_24hr_change=true",
-                )
-                bitcoin = market.get("bitcoin", {})
-                btc_usd = bitcoin.get("usd")
-                btc_change_24h = bitcoin.get("usd_24h_change")
-
-                hashrate = await asyncio.to_thread(
-                    self._fetch_json,
-                    "https://mempool.space/api/v1/mining/hashrate/3d",
-                )
-                difficulty_data = await asyncio.to_thread(
-                    self._fetch_json,
-                    "https://mempool.space/api/v1/difficulty-adjustment",
-                )
-
-                async with self.lock:
-                    self.market_cache = {
-                        "btc_usd": (
+                try:
+                    market = await asyncio.to_thread(
+                        self._fetch_json,
+                        "https://api.coingecko.com/api/v3/simple/price"
+                        "?ids=bitcoin&vs_currencies=usd&include_24hr_change=true",
+                    )
+                    bitcoin = market.get("bitcoin", {})
+                    btc_usd = bitcoin.get("usd")
+                    btc_change_24h = bitcoin.get("usd_24h_change")
+                    async with self.lock:
+                        self.market_cache["btc_usd"] = (
                             float(btc_usd) if btc_usd is not None else None
-                        ),
-                        "btc_change_24h": (
+                        )
+                        self.market_cache["btc_change_24h"] = (
                             float(btc_change_24h)
                             if btc_change_24h is not None
                             else None
-                        ),
-                        "difficulty": (
-                            float(hashrate["currentDifficulty"])
-                            if hashrate.get("currentDifficulty") is not None
+                        )
+                except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+                        json.JSONDecodeError, KeyError, TypeError, ValueError,
+                        OSError) as exc:
+                    logging.warning("Ошибка обновления цены BTC: %s", exc)
+                    try:
+                        ticker = await asyncio.to_thread(
+                            self._fetch_json,
+                            "https://api.binance.com/api/v3/ticker/24hr"
+                            "?symbol=BTCUSDT",
+                        )
+                        async with self.lock:
+                            self.market_cache["btc_usd"] = float(ticker["lastPrice"])
+                            self.market_cache["btc_change_24h"] = float(
+                                ticker["priceChangePercent"]
+                            )
+                    except (urllib.error.URLError, urllib.error.HTTPError,
+                            TimeoutError, json.JSONDecodeError, KeyError,
+                            TypeError, ValueError, OSError) as fallback_exc:
+                        logging.warning(
+                            "Резервное обновление цены BTC не удалось: %s",
+                            fallback_exc,
+                        )
+
+                try:
+                    hashrate = await asyncio.to_thread(
+                        self._fetch_json,
+                        "https://mempool.space/api/v1/mining/hashrate/3d",
+                    )
+                    difficulty = hashrate.get("currentDifficulty")
+                    async with self.lock:
+                        self.market_cache["difficulty"] = (
+                            float(difficulty) if difficulty is not None else None
+                        )
+                except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+                        json.JSONDecodeError, KeyError, TypeError, ValueError,
+                        OSError) as exc:
+                    logging.warning("Ошибка обновления сложности сети: %s", exc)
+                    try:
+                        difficulty_text = await asyncio.to_thread(
+                            self._fetch_text,
+                            "https://blockchain.info/q/getdifficulty",
+                        )
+                        async with self.lock:
+                            self.market_cache["difficulty"] = float(difficulty_text)
+                    except (urllib.error.URLError, urllib.error.HTTPError,
+                            TimeoutError, json.JSONDecodeError, KeyError,
+                            TypeError, ValueError, OSError) as fallback_exc:
+                        logging.warning(
+                            "Резервное обновление сложности сети не удалось: %s",
+                            fallback_exc,
+                        )
+
+                try:
+                    difficulty_data = await asyncio.to_thread(
+                        self._fetch_json,
+                        "https://mempool.space/api/v1/difficulty-adjustment",
+                    )
+                    difficulty_change = difficulty_data.get("previousRetarget")
+                    async with self.lock:
+                        self.market_cache["difficulty_change"] = (
+                            float(difficulty_change)
+                            if difficulty_change is not None
                             else None
-                        ),
-                        "difficulty_change": (
-                            float(difficulty_data["previousRetarget"])
-                            if difficulty_data.get("previousRetarget") is not None
-                            else None
-                        ),
-                    }
-            except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
-                    json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-                logging.warning("Ошибка обновления данных BTC и сети: %s", exc)
+                        )
+                except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError,
+                        json.JSONDecodeError, KeyError, TypeError, ValueError,
+                        OSError) as exc:
+                    logging.warning(
+                        "Ошибка обновления изменения сложности сети: %s",
+                        exc,
+                    )
+            except Exception as exc:
+                logging.warning("Неожиданная ошибка обновления BTC и сети: %s", exc)
             await asyncio.sleep(MARKET_UPDATE_INTERVAL)
 
     async def _update_stats(self):
